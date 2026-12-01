@@ -1,0 +1,50 @@
+name: Pruebas C# System-Pos
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  compilar-y-probar:
+    runs-on: windows-latest
+    steps:
+      - name: Descargar codigo del repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Verificar si existe proyecto .NET
+        id: check_dotnet
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Recurse -Include *.sln,*.csproj
+          if ($files.Count -gt 0) {
+            echo "exists=true" >> $env:GITHUB_OUTPUT
+          } else {
+            echo "exists=false" >> $env:GITHUB_OUTPUT
+            Write-Host "Aun no hay archivos .sln o .csproj en el repositorio."
+          }
+
+      - name: Restaurar dependencias
+        if: steps.check_dotnet.outputs.exists == 'true'
+        run: dotnet restore
+
+      - name: Compilar solucion
+        if: steps.check_dotnet.outputs.exists == 'true'
+        run: dotnet build --configuration Release --no-restore
+
+      - name: Ejecutar pruebas y generar reporte
+        if: steps.check_dotnet.outputs.exists == 'true'
+        run: dotnet test --configuration Release --no-build --logger "trx;LogFileName=resultados.trx"
+
+      - name: Subir reporte de pruebas
+        if: always() && steps.check_dotnet.outputs.exists == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-pruebas-pos
+          path: "**/TestResults/*.trx"
