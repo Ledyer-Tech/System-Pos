@@ -6,6 +6,10 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+  pull-requests: write
+
 jobs:
   compilar-y-probar:
     runs-on: windows-latest
@@ -27,7 +31,6 @@ jobs:
             echo "exists=true" >> $env:GITHUB_OUTPUT
           } else {
             echo "exists=false" >> $env:GITHUB_OUTPUT
-            Write-Host "Aun no hay archivos .sln o .csproj en el repositorio."
           }
 
       - name: Restaurar dependencias
@@ -42,9 +45,10 @@ jobs:
         if: steps.check_dotnet.outputs.exists == 'true'
         run: dotnet test --configuration Release --no-build --logger "trx;LogFileName=resultados.trx"
 
-      - name: Subir reporte de pruebas
-        if: always() && steps.check_dotnet.outputs.exists == 'true'
-        uses: actions/upload-artifact@v4
+      - name: Publicar reporte escrito en el Pull Request
+        if: always() && github.event_name == 'pull_request' && steps.check_dotnet.outputs.exists == 'true'
+        uses: dorny/test-reporter@v1
         with:
-          name: reporte-pruebas-pos
+          name: Reporte de Pruebas System-Pos
           path: "**/TestResults/*.trx"
+          reporter: dotnet-trx
