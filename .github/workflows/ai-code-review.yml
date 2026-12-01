@@ -1,0 +1,232 @@
+name: AI Code Review - Delta
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  delta-review:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Delta Code Review Engine
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DELTA_API_KEY: ${{ secrets.DELTA_API_KEY }}
+          DELTA_BASE_URL: ${{ secrets.DELTA_BASE_URL }}
+          DELTA_PREFERRED_MODELS: ${{ secrets.DELTA_PREFERRED_MODELS }}
+          DELTA_MODEL_ALIASES: ${{ secrets.DELTA_MODEL_ALIASES }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          python3 - << 'EOF'
+          import os
+          import subprocess
+          import json
+          import urllib.request
+          import urllib.error
+          import time
+          import random
+
+          api_key = os.environ.get("DELTA_API_KEY", "").strip()
+          base_url = os.environ.get("DELTA_BASE_URL", "").strip().rstrip("/")
+          raw_preferred = os.environ.get("DELTA_PREFERRED_MODELS", "").strip()
+          raw_aliases = os.environ.get("DELTA_MODEL_ALIASES", "").strip()
+
+          if not api_key:
+              print("Error crítico: La variable DELTA_API_KEY no está configurada o se encuentra vacía.")
+              exit(1)
+
+          if not base_url:
+              print("Error crítico: La variable DELTA_BASE_URL no está configurada o se encuentra vacía.")
+              exit(1)
+
+          preferred_order = [
+              m.strip() for m in raw_preferred.split(",") if m.strip()
+          ] if raw_preferred else []
+
+          model_pool = []
+          if raw_aliases:
+              for item in raw_aliases.split(","):
+                  item = item.strip()
+                  if not item:
+                      continue
+                  if ":" in item:
+                      _, alias_name = item.split(":", 1)
+                      alias_name = alias_name.strip()
+                      if alias_name:
+                          model_pool.append(alias_name)
+                  else:
+                      model_pool.append(item)
+
+          if not model_pool:
+              model_pool = ["NV-TECH", "NV-CORE", "NV-APEX", "NV-LITE"]
+
+          label_model = random.choice(model_pool)
+
+          pr_number = os.environ["PR_NUMBER"]
+          base_ref = os.environ["BASE_REF"]
+
+          headers = {
+              "Content-Type": "application/json",
+              "Authorization": f"Bearer {api_key}",
+              "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+          }
+
+          # 1. AUTODETECCIÓN Y FILTRADO INTELIGENTE
+          print("Delta: Consultando modelos activos disponibles...")
+          selected_model = None
+          available_models = []
+          try:
+              models_req = urllib.request.Request(f"{base_url}/models", headers=headers, method="GET")
+              with urllib.request.urlopen(models_req) as res:
+                  body = json.loads(res.read().decode("utf-8"))
+
+                  # Filtrar para descartar audio, traducciones, embeddings o filtros
+                  excluded_terms = ["whisper", "embed", "guard", "orpheus", "allam"]
+                  available_models = [
+                      m["id"] for m in body.get("data", [])
+                      if not any(term in m["id"] for term in excluded_terms)
+                  ]
+                  print(f"Modelos de texto filtrados disponibles: {len(available_models)}")
+
+                  # Priorizar modelos de texto generales ideales para código
+                  for pref in preferred_order:
+                      if pref in available_models:
+                          selected_model = pref
+                          break
+
+                  if not selected_model and available_models:
+                      selected_model = available_models[0]
+          except Exception as e:
+              print(f"Aviso al consultar la lista de modelos: {e}")
+
+          if not selected_model and preferred_order:
+              selected_model = preferred_order[0]
+
+          if not selected_model:
+              print("Error crítico: No se pudo determinar un modelo para ejecutar la revisión.")
+              exit(1)
+
+          print(f"Delta: Modelo de texto seleccionado -> {label_model}")
+
+          # 2. Obtener los cambios del Pull Request SOLO DE CÓDIGO PURO
+          # (Excluyendo imágenes, binarios, estilos, markup y archivos de interfaz/diseñadores para ahorrar cuota)
+          print("Delta: Obteniendo los cambios de código puro del Pull Request...")
+          subprocess.run(["git", "fetch", "origin", base_ref], check=True)
+
+          pure_code_specs = [
+              "*.cs", "*.java", "*.py", "*.js", "*.ts",
+              "*.sql", "*.sh", "*.ps1", "*.bat", "*.cmd",
+              ":!*Designer.cs", ":!*Designer.java",
+              ":!*.g.cs", ":!*.g.i.cs",
+              ":!*Form*.cs", ":!*View*.cs", ":!*Page*.cs", ":!*Window*.cs",
+              ":!*Modal*.cs", ":!*Dialog*.cs", ":!*UserControl*.cs",
+              ":!*UI*.cs", ":!*Frm*.cs",
+              ":!*View*.java", ":!*Screen*.java", ":!*Activity*.java", ":!*Fragment*.java",
+              ":!*.xaml", ":!*.axaml", ":!*.fxml",
+              ":!*.html", ":!*.htm", ":!*.css", ":!*.scss", ":!*.sass", ":!*.less",
+              ":!*.svg", ":!*.png", ":!*.jpg", ":!*.jpeg", ":!*.gif", ":!*.ico", ":!*.webp",
+              ":!*.bmp", ":!*.tiff", ":!*.mp4", ":!*.mp3", ":!*.wav",
+              ":!*.pdf", ":!*.zip", ":!*.rar", ":!*.7z",
+              ":!*.exe", ":!*.dll", ":!*.pdb", ":!*.nupkg", ":!*.cache", ":!*.jar",
+              ":!*.lock", ":!*.min.js", ":!*.min.css"
+          ]
+
+          diff_result = subprocess.run(
+              ["git", "diff", f"origin/{base_ref}", "HEAD", "--"] + pure_code_specs,
+              capture_output=True, text=True
+          )
+          diff = diff_result.stdout
+
+          if not diff.strip():
+              print("Delta: No se encontraron cambios de código puro en este PR para revisar.")
+              exit(0)
+
+          # Mecanismo de seguridad: Truncar el diff si excede un límite seguro de caracteres
+          MAX_DIFF_LENGTH = 15000
+          if len(diff) > MAX_DIFF_LENGTH:
+              print(f"Delta: El diff es muy extenso ({len(diff)} chars), recortando para ajustarse a los límites de tokens...")
+              diff = diff[:MAX_DIFF_LENGTH] + "\n\n[... Diff truncado por superar el límite de tamaño de tokens ...]"
+
+          # 3. Índice de archivos de código puro del repositorio para evitar falsos reclamos de otros PRs
+          repo_files = []
+          try:
+              ls_res = subprocess.run(["git", "ls-files", "--"] + pure_code_specs, capture_output=True, text=True, check=True)
+              repo_files = ls_res.stdout.splitlines()[:200]
+          except Exception:
+              repo_files = []
+
+          repo_index_text = "\n".join(f"- {path}" for path in repo_files) if repo_files else "(No disponible)"
+
+          try:
+              with open("REGLAS_PROYECTO.md", "r", encoding="utf-8") as f:
+                  reglas = f.read()
+          except FileNotFoundError:
+              reglas = "Aplica buenas prácticas generales de arquitectura en capas y estándares de desarrollo."
+
+          prompt = f"""Eres Delta, el sistema experto de revisión de código automatizada y arquitectura de software. Analiza EXCLUSIVAMENTE los cambios de código puro de este Pull Request (diff) verificando estrictamente que cumplan con el documento de reglas e indicaciones del proyecto.
+
+          === RECORDATORIOS CRÍTICOS DE CONTEXTO ===
+
+          1. PROHIBIDO afirmar que una clase, método, repositorio o archivo "no existe" o "falta" únicamente porque no aparece dentro del DIFF. Si un elemento está en el índice de archivos del repositorio o pudo haberse creado en otro PR anterior, trátalo como existente y enfócate en cómo interactúa con los cambios actuales.
+          2. Si una dependencia o referencia no se ve completa en el DIFF, indícalo como "no visible en el diff actual (verificar en el proyecto)" en lugar de darlo por inexistente o reclamar sin certeza.
+          
+
+          === ÍNDICE DE ARCHIVOS DE CÓDIGO EN EL REPOSITORIO ===
+          {repo_index_text}
+
+          === DOCUMENTO DE REGLAS DE DELTA ===
+          {reglas}
+
+          === CAMBIOS DE CÓDIGO DEL PULL REQUEST (DIFF) ===
+          {diff}
+
+          Responde de forma directa, concisa y estructurada con estas secciones:
+          1. **Cumplimiento de reglas y arquitectura:** infracciones reales detectadas en este diff.
+          2. **Errores lógicos y riesgos:** fallos reales en la lógica, validaciones, datos o manejo de errores.
+          3. **Mejoras recomendadas:** ajustes concretos y limpios para el código modificado.
+          4. **Recordatorios:** puntos clave a tener en cuenta (incluyendo dependencias externas al diff o verificaciones pendientes en el proyecto)."""
+
+          url = f"{base_url}/chat/completions"
+          payload = {
+              "model": selected_model,
+              "messages": [{"role": "user", "content": prompt}]
+          }
+
+          data = json.dumps(payload).encode("utf-8")
+          req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+
+          success = False
+          for attempt in range(1, 4):
+              print(f"--- Delta: Intento número {attempt} con el modelo [{label_model}] ---")
+              try:
+                  with urllib.request.urlopen(req) as response:
+                      res_body = json.loads(response.read().decode("utf-8"))
+                      review_text = res_body["choices"][0]["message"]["content"]
+
+                      comment_body = f"### 🤖 Reporte de Revisión de Delta (`{label_model}`)\n\n{review_text}"
+                      subprocess.run(["gh", "pr", "comment", pr_number, "--body", comment_body], check=True)
+                      print("¡Delta ha publicado su reporte de revisión exitosamente en el Pull Request!")
+                      success = True
+                      break
+              except urllib.error.HTTPError as e:
+                  error_detail = e.read().decode("utf-8")
+                  print(f"Error HTTP {e.code} en el intento {attempt}: {error_detail}")
+                  time.sleep(10)
+              except Exception as e:
+                  print(f"Error inesperado en el intento {attempt}: {e}")
+                  time.sleep(10)
+
+          if not success:
+              print("Error crítico: Delta no pudo completar la revisión.")
+              exit(1)
+          EOF
